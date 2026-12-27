@@ -2,7 +2,7 @@
 /**
  * Plugin Name: PaperPlane Mail Test Child
  * Description: Exposes a REST endpoint for mail function testing. Install on each monitored site.
- * Version: 1.4.16
+ * Version: 1.4.17
  * Requires at least: 5.9
  * Requires PHP: 8.0
  * Author: Paper Plane Factory
@@ -183,6 +183,44 @@ function pp_mt_relay_record(): void {
 	set_transient( $key, $count + 1, PP_MT_RL_RELAY_WINDOW );
 }
 
+/**
+ * Registra una richiesta con firma valida: nonce monouso e contatore anti-relay.
+ * Restituisce '' se accettata, 'replay' se il nonce è già stato usato, 'limit' se il limite è raggiunto.
+ *
+ * Lettura e scrittura avvengono dentro un lock MySQL: senza, più richieste simultanee leggerebbero
+ * lo stesso contatore e passerebbero tutte. Il lock copre solo questi controlli, non l'invio della mail,
+ * e lo chiede solo chi ha firmato con la chiave giusta.
+ */
+function pp_mt_claim_request( string $nonce ): string {
+	global $wpdb;
+	// I lock valgono per tutto il server MySQL: il nome distingue database e prefisso del sito.
+	$lock     = 'pp_mt_' . md5( DB_NAME . '|' . $wpdb->prefix );
+	$suppress = $wpdb->suppress_errors( true );
+	$locked   = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 5)', $lock ) );
+	$wpdb->suppress_errors( $suppress );
+	// '0' = lock occupato per 5 secondi: succede solo con una raffica di richieste, quindi si rifiuta.
+	// null = GET_LOCK non disponibile su questo database: si prosegue senza, i controlli restano validi.
+	if ( $locked === '0' ) {
+		return 'limit';
+	}
+
+	$nonce_key = 'pp_mt_nonce_' . md5( $nonce );
+	if ( get_transient( $nonce_key ) ) {
+		$result = 'replay';
+	} else {
+		set_transient( $nonce_key, 1, 2 * PP_MT_SIG_WINDOW );
+		$result = pp_mt_relay_is_blocked() ? 'limit' : '';
+		if ( $result === '' ) {
+			pp_mt_relay_record();
+		}
+	}
+
+	if ( $locked === '1' ) {
+		$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+	}
+	return $result;
+}
+
 // ─── REST endpoint ────────────────────────────────────────────────────────────
 
 add_action( 'rest_api_init', function () {
@@ -200,9 +238,7 @@ add_action( 'rest_api_init', function () {
 			'pp_check_token' => array(
 				'type'              => 'string',
 				'required'          => false,
-				'sanitize_callback' => function ( $value ) {
-					return substr( preg_replace( '/[^a-zA-Z0-9]/', '', (string) $value ), 0, PP_MT_MAX_TOKEN_LEN );
-				},
+				'sanitize_callback' => 'pp_mt_sanitize_token',
 				'description'       => 'Alphanumeric per-call token for traceability.',
 			),
 		),
@@ -218,8 +254,9 @@ function pp_mt_signature_payload( string $ts, string $nonce, string $token, stri
 
 /**
  * Verifica una richiesta firmata. Restituisce '' se valida, altrimenti il codice del rifiuto:
- * 'invalid' (firma assente o errata), 'clock' (timestamp fuori finestra), 'replay' (nonce già usato).
- * La firma è verificata per prima: solo chi conosce la chiave riceve 'clock' o 'replay'.
+ * 'invalid' (firma assente o errata) o 'clock' (timestamp fuori finestra).
+ * La firma è verificata per prima: solo chi conosce la chiave riceve 'clock'.
+ * Il nonce già usato è controllato dopo, in pp_mt_claim_request().
  */
 function pp_mt_verify_signed( string $secret, array $p ): string {
 	$ts         = $p['pp_ts'] ?? '';
@@ -242,13 +279,16 @@ function pp_mt_verify_signed( string $secret, array $p ): string {
 	if ( abs( time() - (int) $ts ) > PP_MT_SIG_WINDOW ) {
 		return 'clock';
 	}
-	// Nonce monouso, registrato solo dopo una firma valida (richieste non autentiche non riempiono la cache).
-	$key = 'pp_mt_nonce_' . md5( $nonce );
-	if ( get_transient( $key ) ) {
-		return 'replay';
-	}
-	set_transient( $key, 1, 2 * PP_MT_SIG_WINDOW );
 	return '';
+}
+
+/**
+ * Parametri coperti dalla firma: solo il corpo della richiesta. Non usare $request->get_param(),
+ * che se un campo manca nel corpo lo prende dall'URL, dove nessuna firma lo protegge.
+ */
+function pp_mt_signed_params( WP_REST_Request $request ): array {
+	$params = $request->get_json_params() ?: $request->get_body_params();
+	return is_array( $params ) ? $params : array();
 }
 
 function pp_mt_auth( WP_REST_Request $request ) {
@@ -262,17 +302,13 @@ function pp_mt_auth( WP_REST_Request $request ) {
 		return new WP_Error( 'pp_mt_not_configured', 'No secret key yet: open Tools > PaperPlane Mail Test on this site.', array( 'status' => 401 ) );
 	}
 
-	// Parametri grezzi (non sanitizzati): la firma è calcolata dal main sui valori inviati.
-	$params = $request->get_json_params() ?: $request->get_body_params();
+	$params = pp_mt_signed_params( $request );
 
 	// Solo richieste firmate (main ≥ 1.1.10): la chiave non viaggia, la richiesta non è ripetibile.
 	// Il vecchio formato con la chiave in chiaro (pp_secret / Authorization: Bearer) non è più accettato.
-	$error = pp_mt_verify_signed( $secret, is_array( $params ) ? $params : array() );
+	$error = pp_mt_verify_signed( $secret, $params );
 	if ( $error === 'clock' ) {
 		return new WP_Error( 'pp_mt_clock_skew', 'Request timestamp out of range: check the server clocks.', array( 'status' => 401, 'server_time' => time() ) );
-	}
-	if ( $error === 'replay' ) {
-		return new WP_Error( 'pp_mt_replay', 'Request already received.', array( 'status' => 401 ) );
 	}
 	$valid = $error === '';
 
@@ -283,10 +319,14 @@ function pp_mt_auth( WP_REST_Request $request ) {
 		pp_mt_rl_reset();
 		// Relay protection: limita le chiamate autenticate per impedire uso come open relay.
 		// Codice distinto: lo riceve solo chi ha firmato con la chiave giusta.
-		if ( pp_mt_relay_is_blocked() ) {
+		// Il nonce è registrato solo dopo una firma valida: richieste non autentiche non riempiono la cache.
+		$claim = pp_mt_claim_request( $params['pp_nonce'] );
+		if ( $claim === 'replay' ) {
+			return new WP_Error( 'pp_mt_replay', 'Request already received.', array( 'status' => 401 ) );
+		}
+		if ( $claim === 'limit' ) {
 			return new WP_Error( 'pp_mt_rate_limited', 'Too many checks in a short time: try again in a few minutes.', array( 'status' => 429 ) );
 		}
-		pp_mt_relay_record();
 		return true;
 	}
 
@@ -297,6 +337,10 @@ function pp_mt_auth( WP_REST_Request $request ) {
 	// errata da un blocco della REST API fatto dal tema o da un altro plugin. Stessa risposta per
 	// firma errata e IP bloccato, quindi chi tenta non sa se è stato bloccato.
 	return new WP_Error( 'pp_mt_unauthorized', 'Authentication failed: wrong secret key or too many failed attempts.', array( 'status' => 401 ) );
+}
+
+function pp_mt_sanitize_token( $value ): string {
+	return substr( preg_replace( '/[^a-zA-Z0-9]/', '', is_scalar( $value ) ? (string) $value : '' ), 0, PP_MT_MAX_TOKEN_LEN );
 }
 
 function pp_mt_plus_token( string $email, string $token ): string {
@@ -315,7 +359,9 @@ function pp_mt_plus_token( string $email, string $token ): string {
 }
 
 function pp_mt_handle_check( WP_REST_Request $request ) {
-	$raw        = $request->get_param( 'test_email' ) ?? '';
+	// Solo valori firmati: un destinatario aggiunto all'URL viene ignorato.
+	$params     = pp_mt_signed_params( $request );
+	$raw        = sanitize_text_field( $params['test_email'] ?? '' );
 	$recipients = array_filter( array_map( 'sanitize_email', array_map( 'trim', explode( ',', $raw ) ) ) );
 	$recipients = array_slice( array_unique( $recipients ), 0, PP_MT_MAX_RECIPIENTS );
 	if ( empty( $recipients ) ) {
@@ -323,7 +369,7 @@ function pp_mt_handle_check( WP_REST_Request $request ) {
 	}
 
 	// Token univoco per questa call — sopravvive ai plugin di template mail
-	$token = $request->get_param( 'pp_check_token' ) ?? '';
+	$token = pp_mt_sanitize_token( $params['pp_check_token'] ?? '' );
 	if ( $token ) {
 		// Plus addressing: check+{token}@dominio.it
 		$recipients = array_map( fn( $e ) => pp_mt_plus_token( $e, $token ), $recipients );

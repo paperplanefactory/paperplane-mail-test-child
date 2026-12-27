@@ -3,7 +3,7 @@ Contributors: paperplanefactory
 Requires at least: 5.9
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.4.16
+Stable tag: 1.4.17
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -16,6 +16,10 @@ Part of the PaperPlane mail monitoring system. Install this plugin on each clien
 The central site (running the PaperPlane Mail Test plugin) periodically calls the endpoint, verifies that `wp_mail()` works correctly, and sends an alert if something goes wrong.
 
 == Changelog ==
+
+= 1.4.17 =
+* Security: il limite di 20 verifiche ogni 5 minuti e il controllo sulle richieste ripetute valgono anche per le richieste simultanee
+* Security: destinatario e token della mail di test vengono letti solo dai dati firmati; i valori aggiunti all'URL sono ignorati
 
 = 1.4.16 =
 * Security: il limite delle chiamate autenticate (protezione open relay) ora è unico per sito invece che per IP, e scende da 100 a 20 ogni 5 minuti. Chi avesse rubato la chiave di un sito non può più aggirarlo usando molti indirizzi IP. Le verifiche normali della dashboard restano ben sotto il limite
